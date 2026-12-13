@@ -103,6 +103,12 @@ def build_object(folder, info, docs, cfg, robots):
             sets["enhanced"].append(f"enhanced/{k:03d}.jpg")
     elif (out / "enhanced").exists():
         shutil.rmtree(out / "enhanced")
+    for sub in ("original", "enhanced"):           # frames left over from an earlier, longer version
+        if (out / sub).is_dir():
+            keep = {Path(x).name for x in sets.get(sub, [])}
+            for f in (out / sub).glob("*.jpg"):
+                if f.name not in keep:
+                    f.unlink()
     first = (x4 / names[0]) if enhanced else (folder / "images" / names[0])
     write_jpeg(first, out / "thumb.jpg", 84, 480)
 
@@ -118,7 +124,8 @@ def build_object(folder, info, docs, cfg, robots):
         facts.append(("Inventory no.", e(meta["inventory"])))
     step = 360 / info["columns"]
     n_frames = info["columns"] * info["rows"]
-    facts.append(("Frames", f"{n_frames}, one every {step:g}°"
+    step_txt = f"{step:g}°" if abs(step - round(step)) < 0.05 else f"{step:.1f}°"
+    facts.append(("Frames", f"{n_frames}, one every {step_txt}"
                   + (f" at {info['rows']} camera heights" if info["rows"] > 1 else "")))
     movie = e(info.get("movie", ""))
     if meta.get("movie_url"):

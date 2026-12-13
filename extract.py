@@ -120,6 +120,23 @@ def spread_by_time(movie, frames, n):
     return out
 
 
+def drop_repeats(frames, tol=0.5):
+    """Remove frames identical to the one before (movies often end with a copy of their
+    last view, shown for a split second), and a last frame that equals the first."""
+    keep = [frames[0]]
+    for f in frames[1:]:
+        if f.shape != keep[-1].shape or np.abs(f.astype(np.int16) - keep[-1]).mean() > tol:
+            keep.append(f)
+    if len(keep) > 2 and np.abs(keep[-1].astype(np.int16) - keep[0]).mean() <= tol:
+        keep.pop()
+    return keep
+
+
+def frame_hash(img):
+    import hashlib
+    return hashlib.md5(img.tobytes()).hexdigest()
+
+
 def background_info(frames):
     """How dark the top edge and upper sides are: a clean black background gives ~100%.
     (Only matters for 3D experiments; the viewer works on any background.)"""
@@ -138,7 +155,12 @@ def extract(movie, out_root="work", columns=None, rows=None, direction=1, meta=N
     movie = Path(movie)
     name = movie.stem
     out = Path(out_root) / name
+    old_hash = {}                                   # content of the previous extraction
     if (out / "images").exists():
+        for p in sorted((out / "images").glob("*.png")):
+            img = cv2.imread(str(p))
+            if img is not None:
+                old_hash.setdefault(frame_hash(img), p.name)
         shutil.rmtree(out / "images")
     (out / "images").mkdir(parents=True)
 
@@ -152,7 +174,15 @@ def extract(movie, out_root="work", columns=None, rows=None, direction=1, meta=N
         frames = extract_frames(movie, tmp)
     if not frames:
         raise SystemExit(f"{name}: no frames could be read from the movie")
-    if cols and len(frames) < cols * rows:
+    repeats = 0
+    if rows == 1 and not user_set:
+        uniq = drop_repeats(frames)
+        repeats = len(frames) - len(uniq)
+        if repeats:
+            log(f"  note: dropped {repeats} repeated frame{'s' if repeats > 1 else ''}; "
+                f"{len(uniq)} distinct views over the full turn")
+        frames, cols = uniq, len(uniq)
+    elif cols and len(frames) < cols * rows:
         timed = spread_by_time(movie, frames, cols * rows)
         if len(timed) == cols * rows:
             log(f"  note: the movie stores {len(frames)} frames for {cols * rows} views "
@@ -175,12 +205,31 @@ def extract(movie, out_root="work", columns=None, rows=None, direction=1, meta=N
         log(f"  note: using the first {need} of {len(frames)} frames")
         frames = frames[:need]
 
+    new_names = []
     for k, img in enumerate(frames):
         r, c = divmod(k, cols)
-        cv2.imwrite(str(out / "images" / f"r{r + 1:02d}_c{c + 1:03d}.png"), img)
+        fn = f"r{r + 1:02d}_c{c + 1:03d}.png"
+        cv2.imwrite(str(out / "images" / fn), img)
+        new_names.append((fn, frame_hash(img)))
+    x4 = out / "images_x4"
+    if x4.is_dir():                                 # keep upscaled frames whose source is unchanged
+        tmp = out / "images_x4.new"
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir()
+        reused = 0
+        for fn, h in new_names:
+            src = x4 / old_hash[h] if h in old_hash else None
+            if src is not None and src.exists():
+                shutil.copy(src, tmp / fn)          # fresh timestamp: the site rebuilds it
+                reused += 1
+        shutil.rmtree(x4)
+        tmp.rename(x4)
+        if reused < len(new_names):
+            log(f"  {len(new_names) - reused} frames need upscaling again")
     h, w = frames[0].shape[:2]
     info = {"movie": movie.name, "created": read_created(movie), "navg": navg,
-            "is_object_movie": bool(navg), "frames_in_movie": len(frames),
+            "is_object_movie": bool(navg), "frames": len(frames), "repeats_dropped": repeats,
             "columns": cols, "rows": rows, "direction": direction, "size": [w, h],
             "background": background_info(frames), "meta": meta or {}}
     old_info = out / "info.json"
