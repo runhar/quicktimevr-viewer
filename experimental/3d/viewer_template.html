@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>__TITLE__</title>
+<meta name="claude:search" content="An interactive turntable viewer for a museum object photographed from all sides. Drag or swipe to turn the object, pinch or scroll to zoom in on details, or let it spin. Black background with a small floating control bar. Like an old QuickTime VR object movie, rebuilt for the browser.">
+<style>
+  :root { --fg: #e8e4dc; --dim: #8d877c; --line: rgba(255,255,255,.14); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--fg);
+    font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    -webkit-user-select: none; user-select: none; overflow: hidden; }
+  #stage { position: fixed; inset: 0; touch-action: none; cursor: grab; }
+  #stage.dragging { cursor: grabbing; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  header { position: fixed; top: 0; left: 0; right: 0; padding: 14px 18px;
+    display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+    pointer-events: none; }
+  h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .01em; }
+  .sub { color: var(--dim); font-size: 13px; }
+  #bar { position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom));
+    transform: translateX(-50%); display: flex; align-items: center; gap: 4px;
+    padding: 5px; border: 1px solid var(--line); border-radius: 999px;
+    background: rgba(20,20,20,.72); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    transition: opacity .4s; }
+  #bar.idle { opacity: .25; }
+  button { appearance: none; border: 0; background: transparent; color: var(--fg);
+    width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center;
+    cursor: pointer; padding: 0; }
+  button:hover { background: rgba(255,255,255,.1); }
+  button:focus-visible { outline: 2px solid #c9a227; outline-offset: 1px; }
+  button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8;
+    stroke-linecap: round; stroke-linejoin: round; }
+  button.txt { width: auto; padding: 0 12px; border-radius: 999px; font: 600 12px/1 inherit;
+    letter-spacing: .02em; border: 1px solid var(--line); }
+  button.txt.on { background: #c9a227; color: #111; border-color: #c9a227; }
+  #angle { min-width: 52px; text-align: center; font-variant-numeric: tabular-nums;
+    color: var(--dim); font-size: 13px; }
+  #hint { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    padding: 10px 16px; border-radius: 10px; background: rgba(0,0,0,.6); color: var(--fg);
+    font-size: 14px; pointer-events: none; transition: opacity .8s; }
+  #hint.gone { opacity: 0; }
+  footer { position: fixed; right: 14px; bottom: 8px; color: #5d584f; font-size: 11px;
+    pointer-events: none; }
+  @media (max-width: 560px) { footer { display: none; } }
+</style>
+</head>
+<body>
+<div id="stage" aria-label="Turn the object by dragging"><canvas id="cv"></canvas></div>
+<header><div><h1>__TITLE__</h1><div class="sub">__SUBTITLE__</div></div></header>
+<div id="hint">Drag to turn · pinch or scroll to zoom</div>
+<div id="bar">
+  <button id="b-left" title="Turn left (←)" aria-label="Turn left"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+  <button id="b-play" title="Spin (space)" aria-label="Spin"><svg viewBox="0 0 24 24" id="i-play"><path d="M8 5l11 7-11 7z"/></svg></button>
+  <button id="b-right" title="Turn right (→)" aria-label="Turn right"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+  <span id="angle">0°</span>
+  <button id="b-set" class="txt" title="Switch between the AI-enhanced and the original frames (e)" aria-label="Enhanced or original"></button>
+  <button id="b-zoom" title="Reset zoom (0)" aria-label="Reset zoom"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5M8.5 11h5"/></svg></button>
+  <button id="b-full" title="Full screen (f)" aria-label="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+</div>
+<footer>__CREDIT__</footer>
+<script>
+const COLS = __COLS__, ROWS = __ROWS__, DIR = __DIR__, STEP = 360 / COLS;
+const SETS = __SETS__;            // {original: [...], enhanced: [...]} (enhanced is optional)
+const BASE_W = __W__, BASE_H = __H__;
+
+const cv = document.getElementById('cv'), cx = cv.getContext('2d');
+const stage = document.getElementById('stage'), bar = document.getElementById('bar');
+const load = (list) => list.map(s => { const i = new Image(); i.decoding = 'async'; i.src = s; i.onload = () => { dirty = true; }; return i; });
+const LOADED = {};
+for (const k in SETS) LOADED[k] = load(SETS[k]);
+let set = SETS.enhanced ? 'enhanced' : 'original';
+let imgs = LOADED[set];
+
+// view state: pos is a continuous frame position (fractional while moving)
+let pos = 0, row = 0, vel = 0, spinning = false;
+let zoom = 1, panX = 0, panY = 0;
+const SPIN_SPEED = 8;           // frames per second when spinning
+let dpr = 1, W = 0, H = 0, dirty = true, lastT = performance.now();
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  dirty = true;
+}
+addEventListener('resize', resize); resize();
+
+function wrap(p) { return ((p % COLS) + COLS) % COLS; }
+function fit() {
+  const iw = BASE_W, ih = BASE_H;
+  const TOP = 64, BOTTOM = 76;                 // keep clear of the title and the control bar
+  const s = Math.min(W / iw, (H - TOP - BOTTOM) / ih) * 0.98;
+  return { iw, ih, s, cy: (TOP - BOTTOM) / 2 };
+}
+function clampPan() {
+  const { iw, ih, s } = fit();
+  const mx = Math.max(0, (iw * s * zoom - W) / 2 + 40), my = Math.max(0, (ih * s * zoom - H) / 2 + 40);
+  panX = Math.max(-mx, Math.min(mx, panX)); panY = Math.max(-my, Math.min(my, panY));
+}
+
+function draw() {
+  const { iw, ih, s, cy } = fit();
+  cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cx.fillStyle = '#000'; cx.fillRect(0, 0, W, H);
+  cx.imageSmoothingEnabled = true; cx.imageSmoothingQuality = 'high';
+  const kz = s * zoom, dw = iw * kz, dh = ih * kz;
+  const x = (W - dw) / 2 + panX, y = (H - dh) / 2 + cy + panY;
+  const k = wrap(Math.round(pos));            // always a real photo: no blended ghosts
+  const A = imgs[row * COLS + k];
+  if (A.complete) cx.drawImage(A, x, y, dw, dh);
+  document.getElementById('angle').textContent = Math.round(k * STEP) + '°';
+}
+
+function tick(t) {
+  const dt = Math.min(0.05, (t - lastT) / 1000); lastT = t;
+  if (spinning) { pos += SPIN_SPEED * dt * DIR; dirty = true; }
+  else if (!drag && Math.abs(vel) > 0.05) {
+    pos += vel * dt; vel *= Math.pow(0.04, dt); dirty = true;      // momentum, eases out
+    if (Math.abs(vel) <= 0.05) { vel = 0; snap(); }
+  }
+  if (dirty) { draw(); dirty = false; }
+  requestAnimationFrame(tick);
+}
+function snap() {                     // settle on a real photo, smoothly
+  const target = Math.round(pos), from = pos, t0 = performance.now();
+  (function go(t) {
+    const u = Math.min(1, (t - t0) / 180); pos = from + (target - from) * (1 - Math.pow(1 - u, 3));
+    dirty = true; if (u < 1 && !drag && !spinning && vel === 0) requestAnimationFrame(go); else if (u >= 1) pos = target;
+  })(t0);
+}
+
+// pointers: one finger turns (or pans when zoomed with two), two fingers pinch
+const pts = new Map(); let drag = null, pinch = null;
+function pxPerFrame() { return Math.max(8, Math.min(W, 900) / (COLS * 0.9)); }
+stage.addEventListener('pointerdown', e => {
+  stage.setPointerCapture(e.pointerId); pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  downAt = { x: e.clientX, y: e.clientY, n: pts.size };
+  spinning = false; setPlay(); vel = 0; hideHint(); wake();
+  if (pts.size === 1) {
+    drag = { x: e.clientX, y: e.clientY, pos, row, px: panX, py: panY, hist: [[performance.now(), pos]],
+             pan: e.shiftKey || e.button === 1 || e.button === 2 };
+    stage.classList.add('dragging');
+  } else if (pts.size === 2) {
+    const [a, b] = [...pts.values()];
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), z: zoom, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, px: panX, py: panY };
+    drag = null;
+  }
+});
+stage.addEventListener('pointermove', e => {
+  if (!pts.has(e.pointerId)) return;
+  pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch && pts.size === 2) {
+    const [a, b] = [...pts.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    zoomAt(Math.max(1, Math.min(4, pinch.z * d / pinch.d)), pinch.mx, pinch.my, pinch);
+    if (zoom > 1) { panX += mx - pinch.mx; panY += my - pinch.my; clampPan(); }
+    dirty = true;
+  } else if (drag) {
+    if (drag.pan) {
+      panX = drag.px + e.clientX - drag.x; panY = drag.py + e.clientY - drag.y; clampPan();
+    } else {
+      pos = drag.pos - DIR * (e.clientX - drag.x) / pxPerFrame();
+      if (ROWS > 1) row = Math.max(0, Math.min(ROWS - 1, drag.row + Math.round((e.clientY - drag.y) / 60)));
+      const now = performance.now(); drag.hist.push([now, pos]);
+      while (drag.hist.length > 2 && now - drag.hist[0][0] > 100) drag.hist.shift();
+    }
+    dirty = true;
+  }
+});
+function endPointer(e) {
+  if (!pts.has(e.pointerId)) return;
+  pts.delete(e.pointerId);
+  if (drag && !drag.pan) {
+    const h = drag.hist, a = h[0], b = h[h.length - 1], dt = (b[0] - a[0]) / 1000;
+    vel = dt > 0.01 && performance.now() - b[0] < 80 ? Math.max(-40, Math.min(40, (b[1] - a[1]) / dt)) : 0;
+    if (Math.abs(vel) < 0.6) { vel = 0; snap(); }
+  }
+  drag = null; if (pts.size < 2) pinch = null;
+  stage.classList.remove('dragging'); dirty = true;
+}
+stage.addEventListener('pointerup', endPointer);
+stage.addEventListener('pointercancel', endPointer);
+stage.addEventListener('contextmenu', e => e.preventDefault());
+
+function zoomAt(z, sx, sy, base) {
+  const b = base || { z: zoom, px: panX, py: panY };
+  const cxp = sx - W / 2, cyp = sy - H / 2;
+  panX = cxp - (cxp - b.px) * z / b.z; panY = cyp - (cyp - b.py) * z / b.z;
+  zoom = z; if (zoom <= 1.001) { zoom = 1; panX = panY = 0; } clampPan(); dirty = true;
+}
+stage.addEventListener('wheel', e => {
+  e.preventDefault(); hideHint(); wake();
+  if (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+    zoomAt(Math.max(1, Math.min(4, zoom * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0018)))), e.clientX, e.clientY);
+  } else { pos += DIR * e.deltaX / pxPerFrame(); vel = 0; dirty = true; clearTimeout(stage._t); stage._t = setTimeout(snap, 120); }
+}, { passive: false });
+let lastTap = 0, downAt = null;
+stage.addEventListener('pointerup', e => {
+  const now = performance.now();
+  if (!downAt || downAt.n > 1 || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 8) { lastTap = 0; return; }
+  if (now - lastTap < 300) { zoomAt(zoom > 1.5 ? 1 : 2.5, e.clientX, e.clientY); lastTap = 0; } else lastTap = now;
+});
+
+// enhanced / original
+const bSet = document.getElementById('b-set');
+function showSet() {
+  if (!SETS.enhanced) { bSet.style.display = 'none'; return; }
+  bSet.textContent = set === 'enhanced' ? 'AI-enhanced' : 'Original';
+  bSet.classList.toggle('on', set === 'enhanced');
+  bSet.title = set === 'enhanced'
+    ? 'Enlarged 4x by an AI upscaler (Real-ESRGAN). Fine detail may be invented. Tap for the original frames (e)'
+    : 'The original 1999 frames. Tap for the AI-enhanced version (e)';
+}
+bSet.onclick = () => { set = set === 'enhanced' ? 'original' : 'enhanced'; imgs = LOADED[set]; showSet(); dirty = true; wake(); };
+showSet();
+
+// controls
+const playIcon = document.getElementById('i-play');
+function setPlay() { playIcon.innerHTML = spinning ? '<path d="M8 5v14M16 5v14"/>' : '<path d="M8 5l11 7-11 7z"/>'; }
+function step(n) { spinning = false; setPlay(); vel = 0; pos = Math.round(pos) + n * DIR; dirty = true; wake(); }
+document.getElementById('b-left').onclick = () => step(-1);
+document.getElementById('b-right').onclick = () => step(1);
+document.getElementById('b-play').onclick = () => { spinning = !spinning; if (!spinning) snap(); setPlay(); wake(); };
+document.getElementById('b-zoom').onclick = () => { zoom = 1; panX = panY = 0; dirty = true; };
+document.getElementById('b-full').onclick = () => {
+  const d = document, el = d.documentElement;
+  if (d.fullscreenElement || d.webkitFullscreenElement) (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+  else if (el.requestFullscreen || el.webkitRequestFullscreen) {
+    try { const r = (el.requestFullscreen || el.webkitRequestFullscreen).call(el); if (r && r.catch) r.catch(() => {}); } catch (e) {}
+  }
+};
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft') step(-1); else if (e.key === 'ArrowRight') step(1);
+  else if (e.key === ' ') { e.preventDefault(); document.getElementById('b-play').click(); }
+  else if (e.key === 'e') bSet.click();
+  else if (e.key === 'f') document.getElementById('b-full').click();
+  else if (e.key === '0') document.getElementById('b-zoom').click();
+  else if (e.key === '+' || e.key === '=') zoomAt(Math.min(4, zoom * 1.25), W / 2, H / 2);
+  else if (e.key === '-') zoomAt(Math.max(1, zoom / 1.25), W / 2, H / 2);
+});
+// fade the controls when untouched
+let idleT; function wake() { bar.classList.remove('idle'); clearTimeout(idleT); idleT = setTimeout(() => bar.classList.add('idle'), 3500); }
+const hint = document.getElementById('hint');
+function hideHint() { hint.classList.add('gone'); }
+setTimeout(hideHint, 3500);
+
+spinning = true; setPlay(); wake();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

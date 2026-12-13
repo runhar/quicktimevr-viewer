@@ -1,0 +1,13 @@
+# working data: downloaded movies and extracted/upscaled frames (large; rebuilt by gem.py)
+work/
+# upscaler model weights (downloaded on first use)
+weights/
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+# macOS
+.DS_Store
+# 3D experiments output
+experimental/3d/out/
